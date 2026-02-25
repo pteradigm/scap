@@ -263,7 +263,11 @@ impl<'a> ScreenCastPortal<'a> {
             String::from("types"),
             Variant(Box::new(self.proxy.available_source_types()?)),
         );
-        map.insert(String::from("multiple"), Variant(Box::new(false)));
+        map.insert(String::from("multiple"), Variant(Box::new(true)));
+        // persist_mode 2 = transient (session remembered until portal daemon restarts).
+        // Avoids re-prompting the user on every Capturer::build() within the same
+        // desktop session.
+        map.insert(String::from("persist_mode"), Variant(Box::new(2u32)));
         map.insert(
             String::from("cursor_mode"),
             Variant(Box::new(self.cursor_mode)),
