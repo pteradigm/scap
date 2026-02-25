@@ -158,7 +158,19 @@ fn process_callback(stream: &StreamRef, user_data: &mut ListenerUserData) {
                     height: frame_size.height as i32,
                     data: frame_data,
                 })),
-                _ => panic!("Unsupported frame format received"),
+                // RGBA has the same 4-byte-per-pixel [R,G,B,A] layout as RGBx
+                // [R,G,B,pad]. For screen capture the alpha is always 0xFF.
+                // Hyprland commonly negotiates RGBA with PipeWire.
+                VideoFormat::RGBA => user_data.tx.send(Frame::RGBx(RGBxFrame {
+                    display_time: timestamp as u64,
+                    width: frame_size.width as i32,
+                    height: frame_size.height as i32,
+                    data: frame_data,
+                })),
+                other => {
+                    eprintln!("scap: unsupported frame format {:?}, skipping", other);
+                    return;
+                }
             } {
                 eprintln!("{e}");
             }
