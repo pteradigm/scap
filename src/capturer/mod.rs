@@ -85,6 +85,9 @@ pub struct Capturer {
 pub enum CapturerBuildError {
     NotSupported,
     PermissionNotGranted,
+    /// The platform capture engine failed to initialize (e.g. portal timeout,
+    /// PipeWire error, dbus failure).
+    EngineError(String),
 }
 
 impl std::fmt::Display for CapturerBuildError {
@@ -93,6 +96,9 @@ impl std::fmt::Display for CapturerBuildError {
             CapturerBuildError::NotSupported => write!(f, "Screen capturing is not supported"),
             CapturerBuildError::PermissionNotGranted => {
                 write!(f, "Permission to capture the screen is not granted")
+            }
+            CapturerBuildError::EngineError(msg) => {
+                write!(f, "Capture engine initialization failed: {msg}")
             }
         }
     }
@@ -112,7 +118,8 @@ impl Capturer {
         }
 
         let (tx, rx) = mpsc::channel();
-        let engine = engine::Engine::new(&options, tx);
+        let engine = engine::Engine::new(&options, tx)
+            .map_err(CapturerBuildError::EngineError)?;
 
         Ok(Capturer { engine, rx })
     }
