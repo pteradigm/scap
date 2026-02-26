@@ -335,18 +335,14 @@ pub struct LinuxCapturer {
 }
 
 impl LinuxCapturer {
-    // TODO: Error handling
-    pub fn new(options: &Options, tx: mpsc::Sender<Frame>) -> Self {
-        let connection =
-            dbus::blocking::Connection::new_session().expect("Failed to create dbus connection");
+    pub fn new(options: &Options, tx: mpsc::Sender<Frame>) -> Result<Self, LinCapError> {
+        let connection = dbus::blocking::Connection::new_session()
+            .map_err(|e| LinCapError::new(format!("Failed to create dbus connection: {e}")))?;
         let stream_id = ScreenCastPortal::new(&connection)
-            .show_cursor(options.show_cursor)
-            .expect("Unsupported cursor mode")
-            .create_stream()
-            .expect("Failed to get screencast stream")
+            .show_cursor(options.show_cursor)?
+            .create_stream()?
             .pw_node_id();
 
-        // TODO: Fix this hack
         let options = options.clone();
         let (ready_sender, ready_recv) = sync_channel(1);
         let capturer_join_handle = std::thread::spawn(move || {
@@ -357,14 +353,19 @@ impl LinuxCapturer {
             res
         });
 
-        if !ready_recv.recv().expect("Failed to receive") {
-            panic!("Failed to setup capturer");
+        let ready = ready_recv
+            .recv()
+            .map_err(|e| LinCapError::new(format!("PipeWire capturer setup channel closed: {e}")))?;
+        if !ready {
+            return Err(LinCapError::new(
+                "PipeWire capturer failed to initialize".to_string(),
+            ));
         }
 
-        Self {
+        Ok(Self {
             capturer_join_handle: Some(capturer_join_handle),
             _connection: connection,
-        }
+        })
     }
 
     pub fn start_capture(&self) {
@@ -383,6 +384,6 @@ impl LinuxCapturer {
     }
 }
 
-pub fn create_capturer(options: &Options, tx: mpsc::Sender<Frame>) -> LinuxCapturer {
+pub fn create_capturer(options: &Options, tx: mpsc::Sender<Frame>) -> Result<LinuxCapturer, LinCapError> {
     LinuxCapturer::new(options, tx)
 }
