@@ -29,7 +29,7 @@ use windows_capture::{
 
 #[derive(Debug)]
 struct Capturer {
-    pub tx: mpsc::Sender<Frame>,
+    pub tx: mpsc::SyncSender<Frame>,
     pub crop: Option<Area>,
     pub start_time: (i64, SystemTime),
     pub perf_freq: i64,
@@ -116,7 +116,8 @@ impl GraphicsCaptureApiHandler for Capturer {
                     data: raw_frame_buffer.to_vec(),
                 };
 
-                let _ = self.tx.send(Frame::Video(VideoFrame::BGRA(bgr_frame)));
+                // Back-pressure: drop frame if channel is full
+                let _ = self.tx.try_send(Frame::Video(VideoFrame::BGRA(bgr_frame)));
             }
             None => {
                 // get raw frame buffer
@@ -134,7 +135,8 @@ impl GraphicsCaptureApiHandler for Capturer {
                     data: frame_data,
                 };
 
-                let _ = self.tx.send(Frame::Video(VideoFrame::BGRA(bgr_frame)));
+                // Back-pressure: drop frame if channel is full
+                let _ = self.tx.try_send(Frame::Video(VideoFrame::BGRA(bgr_frame)));
             }
         }
         Ok(())
@@ -172,7 +174,7 @@ impl WCStream {
 
 #[derive(Clone, Debug)]
 struct FlagStruct {
-    pub tx: mpsc::Sender<Frame>,
+    pub tx: mpsc::SyncSender<Frame>,
     pub crop: Option<Area>,
 }
 
@@ -184,7 +186,7 @@ pub enum CreateCapturerError {
 
 pub fn create_capturer(
     options: &Options,
-    tx: mpsc::Sender<Frame>,
+    tx: mpsc::SyncSender<Frame>,
 ) -> Result<WCStream, CreateCapturerError> {
     let target = options
         .target
@@ -380,7 +382,7 @@ fn build_audio_stream(
 }
 
 fn spawn_audio_stream(
-    tx: Sender<Frame>,
+    tx: mpsc::SyncSender<Frame>,
     ready_tx: Sender<Result<(), CreateCapturerError>>,
     ctrl_rx: Receiver<AudioStreamControl>,
 ) {
