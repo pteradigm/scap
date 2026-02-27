@@ -45,24 +45,26 @@ impl StreamErrorHandler for ErrorHandler {
 }
 
 pub struct Capturer {
-    pub tx: mpsc::Sender<ChannelItem>,
+    pub tx: mpsc::SyncSender<ChannelItem>,
 }
 
 impl Capturer {
-    pub fn new(tx: mpsc::Sender<ChannelItem>) -> Self {
+    pub fn new(tx: mpsc::SyncSender<ChannelItem>) -> Self {
         Capturer { tx }
     }
 }
 
 impl StreamOutput for Capturer {
     fn did_output_sample_buffer(&self, sample: CMSampleBuffer, of_type: SCStreamOutputType) {
-        self.tx.send((sample, of_type)).unwrap_or(());
+        // Back-pressure: drop frame if channel is full rather than blocking
+        // the SCStream callback thread.
+        let _ = self.tx.try_send((sample, of_type));
     }
 }
 
 pub fn create_capturer(
     options: &Options,
-    tx: mpsc::Sender<ChannelItem>,
+    tx: mpsc::SyncSender<ChannelItem>,
     error_flag: Arc<AtomicBool>,
 ) -> SCStream {
     // If no target is specified, capture the main display

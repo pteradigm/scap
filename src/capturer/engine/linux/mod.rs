@@ -44,7 +44,7 @@ static STREAM_STATE_CHANGED_TO_ERROR: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone)]
 struct ListenerUserData {
-    pub tx: mpsc::Sender<Frame>,
+    pub tx: mpsc::SyncSender<Frame>,
     pub format: spa::param::video::VideoInfoRaw,
 }
 
@@ -110,6 +110,21 @@ unsafe fn get_timestamp(buffer: *mut spa_buffer) -> i64 {
     }
 }
 
+fn try_send_frame(tx: &mpsc::SyncSender<Frame>, frame: Frame) {
+    use std::sync::mpsc::TrySendError;
+    match tx.try_send(frame) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            // Back-pressure: consumer is slower than producer.
+            // Drop this frame silently — the consumer will get the
+            // next one via get_latest_frame().
+        }
+        Err(TrySendError::Disconnected(_)) => {
+            eprintln!("scap: frame channel disconnected");
+        }
+    }
+}
+
 fn process_callback(stream: &StreamRef, user_data: &mut ListenerUserData) {
     let buffer = unsafe { stream.dequeue_raw_buffer() };
     if !buffer.is_null() {
@@ -133,26 +148,26 @@ fn process_callback(stream: &StreamRef, user_data: &mut ListenerUserData) {
                 .to_vec()
             };
 
-            if let Err(e) = match user_data.format.format() {
-                VideoFormat::RGBx => user_data.tx.send(Frame::RGBx(RGBxFrame {
+            match user_data.format.format() {
+                VideoFormat::RGBx => try_send_frame(&user_data.tx, Frame::RGBx(RGBxFrame {
                     display_time: timestamp as u64,
                     width: frame_size.width as i32,
                     height: frame_size.height as i32,
                     data: frame_data,
                 })),
-                VideoFormat::RGB => user_data.tx.send(Frame::RGB(RGBFrame {
+                VideoFormat::RGB => try_send_frame(&user_data.tx, Frame::RGB(RGBFrame {
                     display_time: timestamp as u64,
                     width: frame_size.width as i32,
                     height: frame_size.height as i32,
                     data: frame_data,
                 })),
-                VideoFormat::xBGR => user_data.tx.send(Frame::XBGR(XBGRFrame {
+                VideoFormat::xBGR => try_send_frame(&user_data.tx, Frame::XBGR(XBGRFrame {
                     display_time: timestamp as u64,
                     width: frame_size.width as i32,
                     height: frame_size.height as i32,
                     data: frame_data,
                 })),
-                VideoFormat::BGRx => user_data.tx.send(Frame::BGRx(BGRxFrame {
+                VideoFormat::BGRx => try_send_frame(&user_data.tx, Frame::BGRx(BGRxFrame {
                     display_time: timestamp as u64,
                     width: frame_size.width as i32,
                     height: frame_size.height as i32,
@@ -161,7 +176,7 @@ fn process_callback(stream: &StreamRef, user_data: &mut ListenerUserData) {
                 // RGBA has the same 4-byte-per-pixel [R,G,B,A] layout as RGBx
                 // [R,G,B,pad]. For screen capture the alpha is always 0xFF.
                 // Hyprland commonly negotiates RGBA with PipeWire.
-                VideoFormat::RGBA => user_data.tx.send(Frame::RGBx(RGBxFrame {
+                VideoFormat::RGBA => try_send_frame(&user_data.tx, Frame::RGBx(RGBxFrame {
                     display_time: timestamp as u64,
                     width: frame_size.width as i32,
                     height: frame_size.height as i32,
@@ -171,8 +186,6 @@ fn process_callback(stream: &StreamRef, user_data: &mut ListenerUserData) {
                     eprintln!("scap: unsupported frame format {:?}, skipping", other);
                     return;
                 }
-            } {
-                eprintln!("{e}");
             }
         }
     } else {
@@ -185,7 +198,7 @@ fn process_callback(stream: &StreamRef, user_data: &mut ListenerUserData) {
 // TODO: Format negotiation
 fn pipewire_capturer(
     options: Options,
-    tx: mpsc::Sender<Frame>,
+    tx: mpsc::SyncSender<Frame>,
     ready_sender: &SyncSender<bool>,
     stream_id: u32,
 ) -> Result<(), LinCapError> {
@@ -335,7 +348,7 @@ pub struct LinuxCapturer {
 }
 
 impl LinuxCapturer {
-    pub fn new(options: &Options, tx: mpsc::Sender<Frame>) -> Result<Self, LinCapError> {
+    pub fn new(options: &Options, tx: mpsc::SyncSender<Frame>) -> Result<Self, LinCapError> {
         let connection = dbus::blocking::Connection::new_session()
             .map_err(|e| LinCapError::new(format!("Failed to create dbus connection: {e}")))?;
         let stream_id = ScreenCastPortal::new(&connection)
@@ -384,6 +397,6 @@ impl LinuxCapturer {
     }
 }
 
-pub fn create_capturer(options: &Options, tx: mpsc::Sender<Frame>) -> Result<LinuxCapturer, LinCapError> {
+pub fn create_capturer(options: &Options, tx: mpsc::SyncSender<Frame>) -> Result<LinuxCapturer, LinCapError> {
     LinuxCapturer::new(options, tx)
 }

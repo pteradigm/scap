@@ -1,6 +1,9 @@
 pub mod engine;
 
-use std::{error::Error, sync::mpsc};
+use std::{
+    error::Error,
+    sync::mpsc::{self, TryRecvError},
+};
 
 use engine::ChannelItem;
 
@@ -110,7 +113,7 @@ impl Capturer {
         note = "Use `build` instead of `new` to create a new capturer instance."
     )]
     pub fn new(options: Options) -> Capturer {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(2);
         let engine = engine::Engine::new(&options, tx)
             .expect("Failed to create capture engine");
 
@@ -127,7 +130,7 @@ impl Capturer {
             return Err(CapturerBuildError::PermissionNotGranted);
         }
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(2);
         let engine = engine::Engine::new(&options, tx)
             .map_err(CapturerBuildError::EngineError)?;
 
@@ -154,6 +157,34 @@ impl Capturer {
             if let Some(frame) = self.engine.process_channel_item(res) {
                 return Ok(frame);
             }
+        }
+    }
+
+    /// Drain all pending frames and return the most recent one.
+    ///
+    /// If multiple frames have queued up between calls, this skips the
+    /// older ones and returns only the newest.  Falls back to a blocking
+    /// `recv()` when the channel is empty.
+    pub fn get_latest_frame(&self) -> Result<Frame, mpsc::RecvError> {
+        let mut latest: Option<Frame> = None;
+
+        loop {
+            match self.rx.try_recv() {
+                Ok(item) => {
+                    if let Some(frame) = self.engine.process_channel_item(item) {
+                        latest = Some(frame);
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    return latest.ok_or(mpsc::RecvError);
+                }
+            }
+        }
+
+        match latest {
+            Some(frame) => Ok(frame),
+            None => self.get_next_frame(),
         }
     }
 

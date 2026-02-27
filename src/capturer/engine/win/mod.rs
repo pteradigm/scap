@@ -18,7 +18,7 @@ use windows_capture::capture::Context;
 
 #[derive(Debug)]
 struct Capturer {
-    pub tx: mpsc::Sender<Frame>,
+    pub tx: mpsc::SyncSender<Frame>,
     pub crop: Option<Area>,
 }
 
@@ -80,9 +80,8 @@ impl GraphicsCaptureApiHandler for Capturer {
                     data: raw_frame_buffer.to_vec(),
                 };
 
-                self.tx
-                    .send(Frame::BGRA(bgr_frame))
-                    .expect("Failed to send data");
+                // Back-pressure: drop frame if channel is full
+                let _ = self.tx.try_send(Frame::BGRA(bgr_frame));
             }
             None => {
                 // get raw frame buffer
@@ -100,9 +99,8 @@ impl GraphicsCaptureApiHandler for Capturer {
                     data: frame_data,
                 };
 
-                self.tx
-                    .send(Frame::BGRA(bgr_frame))
-                    .expect("Failed to send data");
+                // Back-pressure: drop frame if channel is full
+                let _ = self.tx.try_send(Frame::BGRA(bgr_frame));
             }
         }
         Ok(())
@@ -132,11 +130,11 @@ impl WCStream {
 
 #[derive(Clone, Debug)]
 struct FlagStruct {
-    pub tx: mpsc::Sender<Frame>,
+    pub tx: mpsc::SyncSender<Frame>,
     pub crop: Option<Area>,
 }
 
-pub fn create_capturer(options: &Options, tx: mpsc::Sender<Frame>) -> WCStream {
+pub fn create_capturer(options: &Options, tx: mpsc::SyncSender<Frame>) -> WCStream {
     let target = options
         .target
         .clone()
