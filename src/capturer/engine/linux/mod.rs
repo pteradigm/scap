@@ -137,15 +137,30 @@ fn process_callback(stream: &StreamRef, user_data: &mut ListenerUserData) {
 
             let n_datas = unsafe { (*buffer).n_datas };
             if n_datas < 1 {
-                return;
+                break 'outside;
             }
+            let datas = unsafe { (*buffer).datas };
+            if datas.is_null() {
+                break 'outside;
+            }
+            let data_ptr = unsafe { (*datas).data as *const u8 };
+            if data_ptr.is_null() {
+                break 'outside;
+            }
+            // Use chunk->size (actual frame bytes) rather than maxsize (buffer
+            // capacity).  maxsize can exceed the mapped region after resolution
+            // changes or buffer reuse, causing a SIGSEGV in to_vec.
+            let data_len = unsafe {
+                let chunk = (*datas).chunk;
+                if !chunk.is_null() && (*chunk).size > 0 {
+                    (*chunk).size as usize
+                } else {
+                    break 'outside;
+                }
+            };
             let frame_size = user_data.format.size();
             let frame_data: Vec<u8> = unsafe {
-                std::slice::from_raw_parts(
-                    (*(*buffer).datas).data as *mut u8,
-                    (*(*buffer).datas).maxsize as usize,
-                )
-                .to_vec()
+                std::slice::from_raw_parts(data_ptr, data_len).to_vec()
             };
 
             match user_data.format.format() {
