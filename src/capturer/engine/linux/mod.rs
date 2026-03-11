@@ -143,24 +143,51 @@ fn process_callback(stream: &StreamRef, user_data: &mut ListenerUserData) {
             if datas.is_null() {
                 break 'outside;
             }
-            let data_ptr = unsafe { (*datas).data as *const u8 };
+
+            // Validate the spa_data before reading.  PipeWire can deliver
+            // DmaBuf or MemFd buffers where `data` is either an fd (not a
+            // pointer) or a stale mapping.  MAP_BUFFERS should mmap them,
+            // but the mapping can fail or be revoked by the compositor.
+            let spa_data = unsafe { &*datas };
+
+            // Only read if the buffer has the READABLE flag set.
+            const SPA_DATA_FLAG_READABLE: u32 = 1;
+            if spa_data.flags & SPA_DATA_FLAG_READABLE == 0 {
+                break 'outside;
+            }
+
+            let data_ptr = spa_data.data as *const u8;
             if data_ptr.is_null() {
                 break 'outside;
             }
+
             // Use chunk->size (actual frame bytes) rather than maxsize (buffer
             // capacity).  maxsize can exceed the mapped region after resolution
             // changes or buffer reuse, causing a SIGSEGV in to_vec.
-            let data_len = unsafe {
-                let chunk = (*datas).chunk;
-                if !chunk.is_null() && (*chunk).size > 0 {
-                    (*chunk).size as usize
-                } else {
+            // Also respect chunk->offset for the start of valid data within
+            // the buffer.
+            let (data_offset, data_len) = unsafe {
+                let chunk = spa_data.chunk;
+                if chunk.is_null() {
                     break 'outside;
                 }
+                let chunk = &*chunk;
+                if chunk.size == 0 {
+                    break 'outside;
+                }
+                let offset = chunk.offset as usize;
+                let size = chunk.size as usize;
+                // Clamp to maxsize to prevent reading beyond the mapped region
+                let maxsize = spa_data.maxsize as usize;
+                if offset >= maxsize {
+                    break 'outside;
+                }
+                let clamped_size = size.min(maxsize - offset);
+                (offset, clamped_size)
             };
             let frame_size = user_data.format.size();
             let frame_data: Vec<u8> = unsafe {
-                std::slice::from_raw_parts(data_ptr, data_len).to_vec()
+                std::slice::from_raw_parts(data_ptr.add(data_offset), data_len).to_vec()
             };
 
             match user_data.format.format() {
