@@ -5,14 +5,14 @@ use std::{
         mpsc::{self, sync_channel, SyncSender},
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use pipewire as pw;
 use pw::{
-    context::Context,
-    main_loop::MainLoop,
-    properties::properties,
+    context::ContextBox,
+    main_loop::MainLoopBox,
+    properties::PropertiesBox,
     spa::{
         self,
         param::{
@@ -26,12 +26,12 @@ use pw::{
         },
         utils::{Direction, SpaTypes},
     },
-    stream::{StreamRef, StreamState},
+    stream::{Stream, StreamState},
 };
 
 use crate::{
     capturer::Options,
-    frame::{BGRxFrame, Frame, RGBFrame, RGBxFrame, XBGRFrame},
+    frame::{BGRxFrame, Frame, RGBFrame, RGBxFrame, VideoFrame, XBGRFrame},
 };
 
 use self::{error::LinCapError, portal::ScreenCastPortal};
@@ -49,7 +49,7 @@ struct ListenerUserData {
 }
 
 fn param_changed_callback(
-    _stream: &StreamRef,
+    _stream: &Stream,
     user_data: &mut ListenerUserData,
     id: u32,
     param: Option<&Pod>,
@@ -77,7 +77,7 @@ fn param_changed_callback(
 }
 
 fn state_changed_callback(
-    _stream: &StreamRef,
+    _stream: &Stream,
     _user_data: &mut ListenerUserData,
     _old: StreamState,
     new: StreamState,
@@ -125,7 +125,7 @@ fn try_send_frame(tx: &mpsc::SyncSender<Frame>, frame: Frame) {
     }
 }
 
-fn process_callback(stream: &StreamRef, user_data: &mut ListenerUserData) {
+fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
     let buffer = unsafe { stream.dequeue_raw_buffer() };
     if !buffer.is_null() {
         'outside: {
@@ -133,7 +133,7 @@ fn process_callback(stream: &StreamRef, user_data: &mut ListenerUserData) {
             if buffer.is_null() {
                 break 'outside;
             }
-            let timestamp = unsafe { get_timestamp(buffer) };
+            let _timestamp = unsafe { get_timestamp(buffer) };
 
             let n_datas = unsafe { (*buffer).n_datas };
             if n_datas < 1 {
@@ -190,45 +190,35 @@ fn process_callback(stream: &StreamRef, user_data: &mut ListenerUserData) {
                 std::slice::from_raw_parts(data_ptr.add(data_offset), data_len).to_vec()
             };
 
-            match user_data.format.format() {
-                VideoFormat::RGBx => try_send_frame(&user_data.tx, Frame::RGBx(RGBxFrame {
-                    display_time: timestamp as u64,
-                    width: frame_size.width as i32,
-                    height: frame_size.height as i32,
-                    data: frame_data,
-                })),
-                VideoFormat::RGB => try_send_frame(&user_data.tx, Frame::RGB(RGBFrame {
-                    display_time: timestamp as u64,
-                    width: frame_size.width as i32,
-                    height: frame_size.height as i32,
-                    data: frame_data,
-                })),
-                VideoFormat::xBGR => try_send_frame(&user_data.tx, Frame::XBGR(XBGRFrame {
-                    display_time: timestamp as u64,
-                    width: frame_size.width as i32,
-                    height: frame_size.height as i32,
-                    data: frame_data,
-                })),
-                VideoFormat::BGRx => try_send_frame(&user_data.tx, Frame::BGRx(BGRxFrame {
-                    display_time: timestamp as u64,
-                    width: frame_size.width as i32,
-                    height: frame_size.height as i32,
-                    data: frame_data,
-                })),
+            let display_time = SystemTime::now();
+            let width = frame_size.width as i32;
+            let height = frame_size.height as i32;
+
+            let video_frame = match user_data.format.format() {
+                VideoFormat::RGBx => VideoFrame::RGBx(RGBxFrame {
+                    display_time, width, height, data: frame_data,
+                }),
+                VideoFormat::RGB => VideoFrame::RGB(RGBFrame {
+                    display_time, width, height, data: frame_data,
+                }),
+                VideoFormat::xBGR => VideoFrame::XBGR(XBGRFrame {
+                    display_time, width, height, data: frame_data,
+                }),
+                VideoFormat::BGRx => VideoFrame::BGRx(BGRxFrame {
+                    display_time, width, height, data: frame_data,
+                }),
                 // RGBA has the same 4-byte-per-pixel [R,G,B,A] layout as RGBx
                 // [R,G,B,pad]. For screen capture the alpha is always 0xFF.
                 // Hyprland commonly negotiates RGBA with PipeWire.
-                VideoFormat::RGBA => try_send_frame(&user_data.tx, Frame::RGBx(RGBxFrame {
-                    display_time: timestamp as u64,
-                    width: frame_size.width as i32,
-                    height: frame_size.height as i32,
-                    data: frame_data,
-                })),
+                VideoFormat::RGBA => VideoFrame::RGBx(RGBxFrame {
+                    display_time, width, height, data: frame_data,
+                }),
                 other => {
                     eprintln!("scap: unsupported frame format {:?}, skipping", other);
                     return;
                 }
-            }
+            };
+            try_send_frame(&user_data.tx, Frame::Video(video_frame));
         }
     } else {
         eprintln!("Out of buffers");
@@ -244,10 +234,8 @@ fn pipewire_capturer(
     ready_sender: &SyncSender<bool>,
     stream_id: u32,
 ) -> Result<(), LinCapError> {
-    pw::init();
-
-    let mainloop = MainLoop::new(None)?;
-    let context = Context::new(&mainloop)?;
+    let mainloop = MainLoopBox::new(None)?;
+    let context = ContextBox::new(mainloop.loop_(), None)?;
     let core = context.connect(None)?;
 
     let user_data = ListenerUserData {
@@ -255,14 +243,14 @@ fn pipewire_capturer(
         format: Default::default(),
     };
 
-    let stream = pw::stream::Stream::new(
+    let mut props = PropertiesBox::new();
+    props.insert(*pw::keys::MEDIA_TYPE, "Video");
+    props.insert(*pw::keys::MEDIA_CATEGORY, "Capture");
+    props.insert(*pw::keys::MEDIA_ROLE, "Screen");
+    let stream = pw::stream::StreamBox::new(
         &core,
         "scap",
-        properties! {
-            *pw::keys::MEDIA_TYPE => "Video",
-            *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => "Screen",
-        },
+        props,
     )?;
 
     let _listener = stream

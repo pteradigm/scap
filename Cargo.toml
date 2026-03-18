@@ -44,6 +44,6 @@ cidre = { version = "0.10.1", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-pipewire = "0.8.0"
+pipewire = "0.9"
 dbus = "0.9.7"
 rand = "0.8.5"
