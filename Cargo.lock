@@ -1096,6 +1096,7 @@ dependencies = [
  "cpal",
  "dbus",
  "futures",
+ "libc",
  "objc",
  "pipewire",
  "rand",

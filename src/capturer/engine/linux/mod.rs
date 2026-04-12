@@ -125,6 +125,83 @@ fn try_send_frame(tx: &mpsc::SyncSender<Frame>, frame: Frame) {
     }
 }
 
+/// SPA buffer data types (from spa/buffer/buffer.h).
+const SPA_DATA_MEM_PTR: u32 = 1;
+const SPA_DATA_MEM_FD: u32 = 2;
+const SPA_DATA_DMA_BUF: u32 = 3;
+
+/// Read frame data from a spa_data, handling DMA-BUF, MemFd, and MemPtr
+/// buffer types.  Returns `None` if the buffer can't be read.
+unsafe fn read_spa_data(spa_data: &pw::spa::sys::spa_data) -> Option<(Vec<u8>, usize, usize)> {
+    let chunk = spa_data.chunk;
+    if chunk.is_null() {
+        return None;
+    }
+    let chunk = &*chunk;
+    if chunk.size == 0 {
+        return None;
+    }
+    let offset = chunk.offset as usize;
+    let size = chunk.size as usize;
+
+    match spa_data.type_ {
+        SPA_DATA_MEM_PTR => {
+            // Direct memory pointer — data is CPU-accessible.
+            let data_ptr = spa_data.data as *const u8;
+            if data_ptr.is_null() {
+                return None;
+            }
+            let maxsize = spa_data.maxsize as usize;
+            if offset >= maxsize {
+                return None;
+            }
+            let clamped = size.min(maxsize - offset);
+            let data = std::slice::from_raw_parts(data_ptr.add(offset), clamped).to_vec();
+            Some((data, offset, clamped))
+        }
+        SPA_DATA_MEM_FD | SPA_DATA_DMA_BUF => {
+            // File-descriptor-backed buffer (memfd or DMA-BUF).
+            // MAP_BUFFERS may have set spa_data.data to a valid mmap, but
+            // on NVIDIA the DMA-BUF mmap can be invalid (SIGSEGV).
+            // Try the mmap'd pointer first; if null, mmap the fd ourselves.
+            let data_ptr = spa_data.data as *const u8;
+            if !data_ptr.is_null() {
+                let maxsize = spa_data.maxsize as usize;
+                if offset < maxsize {
+                    let clamped = size.min(maxsize - offset);
+                    let data = std::slice::from_raw_parts(data_ptr.add(offset), clamped).to_vec();
+                    return Some((data, offset, clamped));
+                }
+            }
+            // Fallback: mmap the fd directly.
+            let fd = spa_data.fd as i64;
+            if fd < 0 {
+                return None;
+            }
+            let map_size = offset + size;
+            let mapped = libc::mmap(
+                std::ptr::null_mut(),
+                map_size,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                fd as libc::c_int,
+                0,
+            );
+            if mapped == libc::MAP_FAILED {
+                return None;
+            }
+            let data = std::slice::from_raw_parts(
+                (mapped as *const u8).add(offset),
+                size,
+            )
+            .to_vec();
+            libc::munmap(mapped, map_size);
+            Some((data, offset, size))
+        }
+        _ => None,
+    }
+}
+
 fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
     let buffer = unsafe { stream.dequeue_raw_buffer() };
     if !buffer.is_null() {
@@ -144,45 +221,14 @@ fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
                 break 'outside;
             }
 
-            // With ALLOC_BUFFERS, PipeWire allocates CPU-accessible
-            // buffers for us and copies from the producer's DMA-BUF.
-            // The data pointer is always a valid CPU pointer when the
-            // buffer is dequeued.
             let spa_data = unsafe { &*datas };
 
-            let data_ptr = spa_data.data as *const u8;
-            if data_ptr.is_null() {
-                break 'outside;
-            }
+            let (frame_data, _data_offset, _data_len) = match unsafe { read_spa_data(spa_data) } {
+                Some(result) => result,
+                None => break 'outside,
+            };
 
-            // Use chunk->size (actual frame bytes) rather than maxsize (buffer
-            // capacity).  maxsize can exceed the mapped region after resolution
-            // changes or buffer reuse, causing a SIGSEGV in to_vec.
-            // Also respect chunk->offset for the start of valid data within
-            // the buffer.
-            let (data_offset, data_len) = unsafe {
-                let chunk = spa_data.chunk;
-                if chunk.is_null() {
-                    break 'outside;
-                }
-                let chunk = &*chunk;
-                if chunk.size == 0 {
-                    break 'outside;
-                }
-                let offset = chunk.offset as usize;
-                let size = chunk.size as usize;
-                // Clamp to maxsize to prevent reading beyond the mapped region
-                let maxsize = spa_data.maxsize as usize;
-                if offset >= maxsize {
-                    break 'outside;
-                }
-                let clamped_size = size.min(maxsize - offset);
-                (offset, clamped_size)
-            };
             let frame_size = user_data.format.size();
-            let frame_data: Vec<u8> = unsafe {
-                std::slice::from_raw_parts(data_ptr.add(data_offset), data_len).to_vec()
-            };
 
             let display_time = SystemTime::now();
             let width = frame_size.width as i32;
@@ -331,15 +377,15 @@ fn pipewire_capturer(
         pw::spa::pod::Pod::from_bytes(&metas_values).unwrap(),
     ];
 
-    // ALLOC_BUFFERS: the consumer allocates CPU-accessible (SHM) buffers
-    // and PipeWire handles DMA-BUF→SHM conversion internally.  This is
-    // required on NVIDIA where DMA-BUF cannot be CPU-mapped via mmap
-    // (MAP_BUFFERS would trigger an SHM fallback request that XDPH 1.3+
-    // rejects as "legacy", destroying the stream).
+    // AUTOCONNECT only — no MAP_BUFFERS.  MAP_BUFFERS asks PipeWire to
+    // mmap DMA-BUF into the consumer address space, but on NVIDIA the
+    // resulting pointer is invalid (SIGSEGV).  Without MAP_BUFFERS,
+    // DMA-BUF spa_data has data=null and fd set; read_spa_data() handles
+    // this by mmap'ing the fd directly.
     stream.connect(
         Direction::Input,
         Some(stream_id),
-        pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::ALLOC_BUFFERS,
+        pw::stream::StreamFlags::AUTOCONNECT,
         &mut params,
     )?;
 
