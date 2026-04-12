@@ -141,4 +141,16 @@ impl Engine {
         #[cfg(not(target_os = "macos"))]
         return Some(data);
     }
+
+    /// Get the portal restore token (Linux only).
+    pub fn restore_token(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.linux.restore_token.clone()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
 }

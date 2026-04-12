@@ -365,19 +365,27 @@ fn pipewire_capturer(
 
 pub struct LinuxCapturer {
     capturer_join_handle: Option<JoinHandle<Result<(), LinCapError>>>,
-    // The pipewire stream is deleted when the connection is dropped.
-    // That's why we keep it alive
-    _connection: dbus::blocking::Connection,
+    /// The D-Bus connection keeps the portal session alive.  Dropping it
+    /// invalidates the PipeWire stream.
+    connection: dbus::blocking::Connection,
+    /// Portal session handle — closed on stop/drop to prevent orphaned
+    /// sessions that cause compositor artefacts.
+    session_handle: Option<dbus::Path<'static>>,
+    /// Restore token from the portal for dialog-free reconnection.
+    pub restore_token: Option<String>,
 }
 
 impl LinuxCapturer {
     pub fn new(options: &Options, tx: mpsc::SyncSender<Frame>) -> Result<Self, LinCapError> {
         let connection = dbus::blocking::Connection::new_session()
             .map_err(|e| LinCapError::new(format!("Failed to create dbus connection: {e}")))?;
-        let stream_id = ScreenCastPortal::new(&connection)
+        let result = ScreenCastPortal::new(&connection)
             .show_cursor(options.show_cursor)?
-            .create_stream()?
-            .pw_node_id();
+            .with_restore_token(options.restore_token.clone())
+            .create_stream()?;
+        let stream_id = result.stream.pw_node_id();
+        let session_handle = result.session_handle;
+        let restore_token = result.restore_token;
 
         let options = options.clone();
         let (ready_sender, ready_recv) = sync_channel(1);
@@ -400,7 +408,9 @@ impl LinuxCapturer {
 
         Ok(Self {
             capturer_join_handle: Some(capturer_join_handle),
-            _connection: connection,
+            connection,
+            session_handle: Some(session_handle),
+            restore_token,
         })
     }
 
@@ -409,14 +419,57 @@ impl LinuxCapturer {
     }
 
     pub fn stop_capture(&mut self) {
+        // Signal PipeWire thread to exit.
         CAPTURER_STATE.store(2, std::sync::atomic::Ordering::Relaxed);
+
+        // Join with a timeout — the thread may be blocked in pw_loop.iterate().
         if let Some(handle) = self.capturer_join_handle.take() {
-            if let Err(e) = handle.join().expect("Failed to join capturer thread") {
-                eprintln!("Error occured capturing: {e}");
+            // Give the PipeWire thread up to 2s to notice the state change
+            // and exit its iterate() loop.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if handle.is_finished() {
+                    if let Err(e) = handle.join().expect("Failed to join capturer thread") {
+                        eprintln!("Error occurred capturing: {e}");
+                    }
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    eprintln!("scap: PipeWire thread did not exit within 2s, detaching");
+                    // Let the thread run to completion in the background.
+                    // It will exit when the D-Bus connection is dropped
+                    // (invalidating the PipeWire stream).
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
         }
+
+        // Close the portal session to prevent orphaned sessions that
+        // cause compositor artefacts (e.g. Hyprland screen-share flicker).
+        if let Some(ref session_handle) = self.session_handle.take() {
+            let proxy = self.connection.with_proxy(
+                "org.freedesktop.portal.Desktop",
+                session_handle.clone(),
+                Duration::from_secs(1),
+            );
+            let _ = proxy.method_call::<(), _, _, _>(
+                "org.freedesktop.portal.Session",
+                "Close",
+                (),
+            );
+        }
+
+        // Reset global statics so subsequent capturers in this process
+        // don't inherit stale state.
         CAPTURER_STATE.store(0, std::sync::atomic::Ordering::Relaxed);
         STREAM_STATE_CHANGED_TO_ERROR.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for LinuxCapturer {
+    fn drop(&mut self) {
+        self.stop_capture();
     }
 }
 

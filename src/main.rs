@@ -58,7 +58,7 @@ fn main() {
     // Capture 100 frames
     for i in 0..100 {
         let frame = loop {
-            match recorder.get_next_frame().expect("Error") {
+            match recorder.get_next_frame(std::time::Duration::from_secs(5)).expect("Error") {
                 Frame::Video(frame) => {
                     break frame;
                 }

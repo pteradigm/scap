@@ -3,6 +3,7 @@ pub mod engine;
 use std::{
     error::Error,
     sync::mpsc::{self, TryRecvError},
+    time::Duration,
 };
 
 use engine::ChannelItem;
@@ -76,6 +77,10 @@ pub struct Options {
     /// Only implemented for Windows and macOS currently
     pub captures_audio: bool,
     pub exclude_current_process_audio: bool,
+    /// Portal restore token from a previous session.  When set, the
+    /// XDG Desktop Portal skips the interactive screen-selection dialog
+    /// on Linux.  Ignored on other platforms.
+    pub restore_token: Option<String>,
 }
 
 /// Screen capturer class
@@ -139,13 +144,26 @@ impl Capturer {
         self.engine.stop();
     }
 
-    /// Get the next captured frame
-    pub fn get_next_frame(&self) -> Result<Frame, mpsc::RecvError> {
+    /// Get the next captured frame, blocking up to `timeout`.
+    ///
+    /// Returns `Err(RecvError)` if the channel disconnects (capture engine
+    /// died) or if no frame arrives within the timeout (stream likely dead).
+    pub fn get_next_frame(&self, timeout: Duration) -> Result<Frame, mpsc::RecvError> {
+        let deadline = std::time::Instant::now() + timeout;
         loop {
-            let res = self.rx.recv()?;
-
-            if let Some(frame) = self.engine.process_channel_item(res) {
-                return Ok(frame);
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(mpsc::RecvError);
+            }
+            match self.rx.recv_timeout(remaining) {
+                Ok(item) => {
+                    if let Some(frame) = self.engine.process_channel_item(item) {
+                        return Ok(frame);
+                    }
+                    // Non-frame channel item (e.g. metadata), loop for next.
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(mpsc::RecvError),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(mpsc::RecvError),
             }
         }
     }
@@ -153,9 +171,11 @@ impl Capturer {
     /// Drain all pending frames and return the most recent one.
     ///
     /// If multiple frames have queued up between calls, this skips the
-    /// older ones and returns only the newest.  Falls back to a blocking
-    /// `recv()` when the channel is empty.
-    pub fn get_latest_frame(&self) -> Result<Frame, mpsc::RecvError> {
+    /// older ones and returns only the newest.  Falls back to a bounded
+    /// `recv_timeout()` when the channel is empty.  Returns `Err(RecvError)`
+    /// if the channel disconnects or no frame arrives within `timeout`
+    /// (indicating the PipeWire stream is likely dead).
+    pub fn get_latest_frame(&self, timeout: Duration) -> Result<Frame, mpsc::RecvError> {
         let mut latest: Option<Frame> = None;
 
         loop {
@@ -174,13 +194,24 @@ impl Capturer {
 
         match latest {
             Some(frame) => Ok(frame),
-            None => self.get_next_frame(),
+            None => self.get_next_frame(timeout),
         }
     }
 
     /// Get the dimensions the frames will be captured in
     pub fn get_output_frame_size(&mut self) -> [u32; 2] {
         self.engine.get_output_frame_size()
+    }
+
+    /// Get the portal restore token from the current session.
+    ///
+    /// On Linux, this returns the token issued by the XDG Desktop Portal
+    /// after the user selects a screen.  Pass it via `Options::restore_token`
+    /// on subsequent `Capturer::build()` calls to skip the dialog.
+    /// Returns `None` on non-Linux platforms or if the portal didn't
+    /// issue a token.
+    pub fn restore_token(&self) -> Option<String> {
+        self.engine.restore_token()
     }
 
     pub fn raw(&self) -> RawCapturer {

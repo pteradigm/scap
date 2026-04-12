@@ -221,6 +221,20 @@ pub struct ScreenCastPortal<'a> {
     proxy: Proxy<'a, &'a Connection>,
     token: String,
     cursor_mode: u32,
+    /// Optional restore token from a previous session.  When present,
+    /// the portal skips the interactive screen-selection dialog.
+    restore_token: Option<String>,
+}
+
+/// Result of a successful `create_stream` call.
+pub struct PortalStreamResult {
+    pub stream: Stream,
+    pub session_handle: dbus::Path<'static>,
+    /// Restore token for silent reconnection.  Pass this to
+    /// `ScreenCastPortal::with_restore_token()` on subsequent builds
+    /// to avoid the interactive dialog.  `None` if the portal or
+    /// compositor does not support restore tokens.
+    pub restore_token: Option<String>,
 }
 
 impl<'a> ScreenCastPortal<'a> {
@@ -237,7 +251,15 @@ impl<'a> ScreenCastPortal<'a> {
             proxy,
             token,
             cursor_mode: 1,
+            restore_token: None,
         }
+    }
+
+    /// Set a restore token from a previous session to skip the
+    /// interactive screen-selection dialog.
+    pub fn with_restore_token(mut self, token: Option<String>) -> Self {
+        self.restore_token = token;
+        self
     }
 
     fn create_session_args(&self) -> arg::PropMap {
@@ -272,6 +294,13 @@ impl<'a> ScreenCastPortal<'a> {
             String::from("cursor_mode"),
             Variant(Box::new(self.cursor_mode)),
         );
+        // Pass restore_token from a previous session to skip the dialog.
+        if let Some(ref token) = self.restore_token {
+            map.insert(
+                String::from("restore_token"),
+                Variant(Box::new(token.clone())),
+            );
+        }
         Ok(map)
     }
 
@@ -311,7 +340,7 @@ impl<'a> ScreenCastPortal<'a> {
         Ok(())
     }
 
-    fn create_session(&self) -> Result<dbus::Path, LinCapError> {
+    fn create_session(&self) -> Result<dbus::Path<'static>, LinCapError> {
         let request_handle = self.proxy.create_session(self.create_session_args())?;
 
         let response = Arc::new(Mutex::new(None));
@@ -373,7 +402,7 @@ impl<'a> ScreenCastPortal<'a> {
         Err(LinCapError::new(String::from("Did not get response")))
     }
 
-    fn start(&self, session_handle: dbus::Path) -> Result<Stream, LinCapError> {
+    fn start(&self, session_handle: dbus::Path) -> Result<(Stream, Option<String>), LinCapError> {
         let request_handle = self.proxy.start(session_handle, "", PropMap::new())?;
 
         let response = Arc::new(Mutex::new(None));
@@ -388,9 +417,16 @@ impl<'a> ScreenCastPortal<'a> {
 
         if let Some(res) = response.lock()?.take() {
             match_response!(res.response);
+
+            // Extract restore_token if the portal returned one.
+            let restore_token = res
+                .results
+                .get("restore_token")
+                .and_then(|v| v.0.as_str().map(String::from));
+
             match res.results.get("streams") {
                 Some(s) => match Stream::from_dbus(s) {
-                    Some(s) => return Ok(s),
+                    Some(s) => return Ok((s, restore_token)),
                     None => {
                         return Err(LinCapError::new(String::from(
                             "Failed to extract stream properties",
@@ -404,10 +440,20 @@ impl<'a> ScreenCastPortal<'a> {
         Err(LinCapError::new(String::from("Did not get response")))
     }
 
-    pub fn create_stream(&self) -> Result<Stream, LinCapError> {
+    /// Create a screencast stream via the XDG Desktop Portal.
+    ///
+    /// Returns a [`PortalStreamResult`] containing the PipeWire stream,
+    /// the D-Bus session handle (caller MUST close on teardown), and an
+    /// optional restore token for dialog-free reconnection.
+    pub fn create_stream(&self) -> Result<PortalStreamResult, LinCapError> {
         let session_handle = self.create_session()?;
         self.select_sources(session_handle.clone())?;
-        self.start(session_handle)
+        let (stream, restore_token) = self.start(session_handle.clone())?;
+        Ok(PortalStreamResult {
+            stream,
+            session_handle,
+            restore_token,
+        })
     }
 
     pub fn show_cursor(mut self, mode: bool) -> Result<Self, LinCapError> {
