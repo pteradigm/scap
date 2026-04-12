@@ -144,17 +144,11 @@ fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
                 break 'outside;
             }
 
-            // Validate the spa_data before reading.  PipeWire can deliver
-            // DmaBuf or MemFd buffers where `data` is either an fd (not a
-            // pointer) or a stale mapping.  MAP_BUFFERS should mmap them,
-            // but the mapping can fail or be revoked by the compositor.
+            // With ALLOC_BUFFERS, PipeWire allocates CPU-accessible
+            // buffers for us and copies from the producer's DMA-BUF.
+            // The data pointer is always a valid CPU pointer when the
+            // buffer is dequeued.
             let spa_data = unsafe { &*datas };
-
-            // Only read if the buffer has the READABLE flag set.
-            const SPA_DATA_FLAG_READABLE: u32 = 1;
-            if spa_data.flags & SPA_DATA_FLAG_READABLE == 0 {
-                break 'outside;
-            }
 
             let data_ptr = spa_data.data as *const u8;
             if data_ptr.is_null() {
@@ -337,10 +331,15 @@ fn pipewire_capturer(
         pw::spa::pod::Pod::from_bytes(&metas_values).unwrap(),
     ];
 
+    // ALLOC_BUFFERS: the consumer allocates CPU-accessible (SHM) buffers
+    // and PipeWire handles DMA-BUF→SHM conversion internally.  This is
+    // required on NVIDIA where DMA-BUF cannot be CPU-mapped via mmap
+    // (MAP_BUFFERS would trigger an SHM fallback request that XDPH 1.3+
+    // rejects as "legacy", destroying the stream).
     stream.connect(
         Direction::Input,
         Some(stream_id),
-        pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+        pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::ALLOC_BUFFERS,
         &mut params,
     )?;
 
